@@ -77,6 +77,8 @@ export function useList<T extends { name: string }>(
   // Rows are saved only after the first response, so `initialData` rows,
   // changed or not, never replace rows that a real response cached.
   let hasResponse = false
+  // The offsets the loaded rows cover.
+  const loaded = { start: _start.value, end: _start.value }
   // The rows `data` shows: `rawRows` after `transform`. `data` is exposed via
   // the `result` computed below, which reads from `allData`, not from the
   // underlying fetch's own `data` ref.
@@ -124,7 +126,19 @@ export function useList<T extends { name: string }>(
   const fetchOptions: UseFetchOptions = {
     immediate,
     refetch,
-    beforeFetch: requests.beforeFetch,
+    beforeFetch(ctx) {
+      requests.beforeFetch(ctx)
+      const { start, limit } = getPage(ctx.url)
+      // A request for a page that is already loaded is a refetch, so it asks
+      // for every loaded row.
+      if (start > loaded.start && start + limit <= loaded.end) {
+        ctx.url = setPage(ctx.url, {
+          start: loaded.start,
+          limit: loaded.end - loaded.start,
+        })
+      }
+      return ctx
+    },
     initialData: initialData || null,
     afterFetch: handleAfterFetch<T>({
       ...options,
@@ -133,8 +147,7 @@ export function useList<T extends { name: string }>(
         hasResponse = true
         return setRows(rows)
       },
-      _start,
-      _limit,
+      loaded,
       hasNextPage,
     }),
     onFetchError: requests.onFetchError(handleFetchError<T>(options)),
@@ -180,6 +193,7 @@ export function useList<T extends { name: string }>(
 
   const previous = () => {
     _start.value = Math.max(0, _start.value - _limit.value)
+    loaded.end = Math.min(loaded.end, _start.value + _limit.value)
     if (!refetch) execute()
   }
 
@@ -363,6 +377,22 @@ function unwrapDeep<V>(value: V): V {
   return raw
 }
 
+function getPage(url: string) {
+  const params = new URLSearchParams(url.split('?')[1])
+  return {
+    start: Number(params.get('start')),
+    limit: Number(params.get('limit')),
+  }
+}
+
+function setPage(url: string, page: { start: number; limit: number }) {
+  const [path, query] = url.split('?')
+  const params = new URLSearchParams(query)
+  params.set('start', String(page.start))
+  params.set('limit', String(page.limit))
+  return `${path}?${params}`
+}
+
 function canUseCachedFallback(error: unknown, staleOnError: boolean) {
   return !error || (staleOnError && !(error instanceof FrappeResponseError))
 }
@@ -371,14 +401,12 @@ function handleAfterFetch<T extends { name: string }>({
   onSuccess,
   getRawRows,
   setRows,
-  _start,
-  _limit,
+  loaded,
   hasNextPage,
 }: UseListOptions<T> & {
   getRawRows: () => T[] | null
   setRows: (rows: T[]) => T[]
-  _start: Ref<number>
-  _limit: Ref<number>
+  loaded: { start: number; end: number }
   hasNextPage: Ref<boolean>
 }) {
   return function (
@@ -389,6 +417,7 @@ function handleAfterFetch<T extends { name: string }>({
   ) {
     if (ctx.data) {
       let resultData = ctx.data.data
+      const { start, limit } = getPage(ctx.context.url)
       if (resultData[0]?.name) {
         for (let row of resultData) {
           row.name = String(row.name)
@@ -397,13 +426,15 @@ function handleAfterFetch<T extends { name: string }>({
       if (ctx.data.has_next_page != null) {
         hasNextPage.value = ctx.data.has_next_page
       } else {
-        hasNextPage.value = resultData.length < _limit.value ? false : true
+        hasNextPage.value = resultData.length < limit ? false : true
       }
 
       let rawRows =
-        _start.value === 0
+        start <= loaded.start
           ? resultData
           : [...(getRawRows() || []), ...resultData]
+      loaded.start = Math.min(loaded.start, start)
+      loaded.end = start + limit
       let rows = setRows(rawRows)
       ctx.data.data = rows
       if (onSuccess) {

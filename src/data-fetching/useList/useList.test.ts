@@ -251,6 +251,124 @@ describe('useList', () => {
     expect(users.hasPreviousPage).toBe(false)
   })
 
+  describe('after more pages are loaded', () => {
+    let rows: { name: string; status: string }[]
+    let requests: string[]
+
+    beforeEach(() => {
+      rows = [5, 4, 3, 2, 1].map((n) => ({ name: `T${n}`, status: 'Open' }))
+      requests = []
+      server.use(
+        http.get(url('/api/v2/document/Ticket'), ({ request }) => {
+          const params = new URL(request.url).searchParams
+          const start = Number(params.get('start'))
+          const limit = Number(params.get('limit'))
+          const status = JSON.parse(params.get('filters') || '{}').status
+          const matching = rows.filter(
+            (row) => !status || row.status === status,
+          )
+          requests.push(`${start}+${limit}`)
+          return HttpResponse.json({
+            data: matching.slice(start, start + limit),
+            has_next_page: matching.length > start + limit,
+          })
+        }),
+        http.delete(url('/api/v2/document/Ticket/:name'), ({ params }) => {
+          rows = rows.filter((row) => row.name !== params.name)
+          return HttpResponse.json({ data: 'ok' })
+        }),
+      )
+    })
+
+    const names = (list: { data: { name: string }[] | null }) =>
+      list.data?.map((row) => row.name)
+
+    async function twoPages(options = {}) {
+      const tickets = useList<{ name: string; status: string }>({
+        baseUrl,
+        doctype: 'Ticket',
+        limit: 2,
+        immediate: false,
+        ...options,
+      })
+      await tickets.fetch()
+      tickets.next()
+      await vi.waitFor(() => expect(tickets.data).toHaveLength(4))
+      return tickets
+    }
+
+    it('reload refetches every loaded row in one request', async () => {
+      const tickets = await twoPages()
+      rows = [{ name: 'T6', status: 'Open' }, ...rows]
+
+      await tickets.reload()
+
+      expect(names(tickets)).toStrictEqual(['T6', 'T5', 'T4', 'T3'])
+      expect(requests).toStrictEqual(['0+2', '2+2', '0+4'])
+      expect(tickets.start).toBe(2)
+
+      tickets.next()
+      await vi.waitFor(() =>
+        expect(names(tickets)).toStrictEqual([
+          'T6',
+          'T5',
+          'T4',
+          'T3',
+          'T2',
+          'T1',
+        ]),
+      )
+      expect(tickets.hasNextPage).toBe(false)
+    })
+
+    it('a delete refetches every loaded row', async () => {
+      const tickets = await twoPages()
+
+      await tickets.delete.submit({ name: 'T4' })
+
+      await vi.waitFor(() =>
+        expect(names(tickets)).toStrictEqual(['T5', 'T3', 'T2', 'T1']),
+      )
+    })
+
+    it('a filter change replaces the loaded rows', async () => {
+      const status = ref('Open')
+      const tickets = await twoPages({ filters: { status } })
+      rows[1].status = 'Closed'
+
+      status.value = 'Closed'
+
+      await vi.waitFor(() => expect(names(tickets)).toStrictEqual(['T4']))
+    })
+
+    it('previous drops the last page', async () => {
+      const tickets = await twoPages()
+      tickets.next()
+      await vi.waitFor(() => expect(tickets.data).toHaveLength(5))
+
+      tickets.previous()
+
+      await vi.waitFor(() =>
+        expect(names(tickets)).toStrictEqual(['T5', 'T4', 'T3', 'T2']),
+      )
+      expect(tickets.start).toBe(2)
+    })
+
+    it('reload replaces the rows of a list that starts past 0', async () => {
+      const tickets = useList({
+        baseUrl,
+        doctype: 'Ticket',
+        start: 2,
+        limit: 2,
+        immediate: false,
+      })
+      await tickets.fetch()
+      await tickets.reload()
+
+      expect(names(tickets as any)).toStrictEqual(['T3', 'T2'])
+    })
+  })
+
   it('dynamic filters should refetch the list', async () => {
     const query = ref('user1')
     const users = useList({
